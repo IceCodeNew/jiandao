@@ -158,6 +158,73 @@ describe("translation queue helpers", () => {
       "Page title",
       "page body",
       llmProvider,
+      expect.any(AbortSignal),
     )
+  })
+
+  it("runs webpage summary requests ahead of already-queued paragraph translations", async () => {
+    const localProvider: ProviderConfig = {
+      ...llmProvider,
+      id: "local-http",
+      provider: "openai-compatible",
+      baseURL: "http://127.0.0.1:3425/v1",
+    }
+    const resolvers: Array<(value: string) => void> = []
+    const started: string[] = []
+    let releaseRest = false
+    executeTranslateMock.mockImplementation((text: string) => {
+      started.push(`translate:${text}`)
+      if (releaseRest)
+        return Promise.resolve(`done:${text}`)
+      return new Promise<string>(resolve => resolvers.push(resolve))
+    })
+    generateArticleSummaryMock.mockImplementation(async () => {
+      started.push("summary")
+      return "Fast summary"
+    })
+
+    const { setUpWebPageTranslationQueue } = await import("../translation-queues")
+    await setUpWebPageTranslationQueue()
+
+    const enqueueTranslate = getRegisteredMessageHandler("enqueueTranslateRequest")
+    const getSummary = getRegisteredMessageHandler("getOrGenerateWebPageSummary")
+    const now = Date.now()
+
+    // Fill all 6 HTTP/1.1 connection slots plus 1 queued paragraph (distinct context keeps each in its own batch).
+    const paragraphs = Array.from({ length: 7 }, (_, i) => enqueueTranslate({
+      data: {
+        text: `p${i}`,
+        langConfig: DEFAULT_CONFIG.language,
+        providerConfig: localProvider,
+        scheduleAt: now + i,
+        hash: `hash-${i}`,
+        webTitle: `Title ${i}`,
+      },
+    }))
+
+    // Wait for batchDelay (100ms) so all 7 batches enter the RequestQueue (6 in-flight, p6 waiting).
+    await new Promise(resolve => setTimeout(resolve, 150))
+    expect(started).toHaveLength(6)
+
+    const summaryPromise = getSummary({
+      data: {
+        webTitle: "New page",
+        webContent: "New page content",
+        providerConfig: localProvider,
+      },
+    })
+    // Allow summary hashing + cache lookup to enqueue into RequestQueue before freeing a slot.
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    // Free one slot: the summary should take it before the waiting paragraph p6.
+    resolvers[0]("t0")
+    await expect(summaryPromise).resolves.toBe("Fast summary")
+    expect(started[6]).toBe("summary")
+
+    // Finish remaining paragraphs so no promises leak.
+    releaseRest = true
+    for (const resolve of resolvers.slice(1))
+      resolve("done")
+    await Promise.all(paragraphs)
   })
 })
