@@ -82,8 +82,9 @@ async function getOrGenerateWebPageSummary(
   }
 
   try {
-    // An optional summary failure still informs the shared pace, but must not retry or drain translations.
-    const summary = await requestQueue.enqueue(thunk, Date.now(), cacheKey, {
+    // Run ahead of queued paragraphs so the summary can land within the 5s wait cap;
+    // an optional summary failure still informs the shared pace, but must not retry or drain translations.
+    const summary = await requestQueue.enqueue(thunk, 0, cacheKey, {
       retryPolicy: { decide: () => ({ action: "fail" }) },
       signals: [pageSignal],
     })

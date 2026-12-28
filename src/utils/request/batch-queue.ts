@@ -51,11 +51,15 @@ export interface BatchOptions<T, R> {
   onError?: (error: Error, context: { batchKey: string, retryCount: number, isFallback: boolean }) => void
 }
 
+/** After this many clean batches in a row, shrunk limits step back up toward the defaults. */
+const RELAX_AFTER = 20
+
 export class BatchQueue<T, R> {
   private pendingBatchMap = new Map<string, PendingBatch<T, R>>()
   private nextScheduleTimer: NodeJS.Timeout | null = null
   private defaultLimits: BatchLimits
   private learnedLimits = new Map<string, BatchLimits>()
+  private successStreaks = new Map<string, number>()
   private storedLimits?: (limitKey: string) => BatchLimits | undefined
   private onLimitsLearned?: (limitKey: string, limits: BatchLimits) => void
   private batchDelay: number
@@ -193,6 +197,7 @@ export class BatchQueue<T, R> {
         throw new BatchCountMismatchError(tasks.length, results.length, results)
       }
 
+      this.recordBatchSuccess(limitKey)
       tasks.forEach((task, index) => task.resolve(results[index]))
     }
     catch (error) {
@@ -204,6 +209,8 @@ export class BatchQueue<T, R> {
         tasks.forEach(task => task.reject(err))
         return
       }
+
+      this.successStreaks.set(limitKey, 0)
 
       if (tasks.length > 1) {
         this.shrinkLimits(limitKey, tasks)
@@ -223,7 +230,7 @@ export class BatchQueue<T, R> {
     }
   }
 
-  /** Remembers that this service cannot handle a batch this size. Limits only ever shrink. */
+  /** Remembers that this service cannot handle a batch this size. */
   private shrinkLimits(limitKey: string, tasks: BatchTask<T, R>[]) {
     const current = this.limitsFor(limitKey)
     const characters = tasks.reduce((sum, task) => sum + this.getCharacters(task.data), 0)
@@ -231,6 +238,25 @@ export class BatchQueue<T, R> {
       maxItems: Math.max(1, Math.min(current.maxItems, Math.floor(tasks.length / 2))),
       maxCharacters: Math.max(1, Math.min(current.maxCharacters, Math.floor(characters / 2))),
     }
+    this.learnedLimits.set(limitKey, limits)
+    this.onLimitsLearned?.(limitKey, limits)
+  }
+
+  /** Steps shrunk limits back up toward the defaults after a run of clean batches. */
+  private recordBatchSuccess(limitKey: string) {
+    const current = this.limitsFor(limitKey)
+    if (current.maxItems >= this.defaultLimits.maxItems && current.maxCharacters >= this.defaultLimits.maxCharacters)
+      return
+    const streak = (this.successStreaks.get(limitKey) ?? 0) + 1
+    if (streak < RELAX_AFTER) {
+      this.successStreaks.set(limitKey, streak)
+      return
+    }
+    this.successStreaks.set(limitKey, 0)
+    const maxItems = Math.min(this.defaultLimits.maxItems, current.maxItems * 2)
+    const proportionalChars = Math.round(this.defaultLimits.maxCharacters * maxItems / this.defaultLimits.maxItems)
+    const maxCharacters = Math.min(this.defaultLimits.maxCharacters, Math.max(current.maxCharacters * 2, proportionalChars))
+    const limits = { maxItems, maxCharacters }
     this.learnedLimits.set(limitKey, limits)
     this.onLimitsLearned?.(limitKey, limits)
   }

@@ -454,6 +454,44 @@ describe("batchQueue – error handling", () => {
     expect(mockExecuteTranslate).toHaveBeenCalledTimes(2)
   })
 
+  it("relaxes shrunk limits back toward defaults after a run of successful batches", async () => {
+    vi.useFakeTimers()
+    mockBatchAnswers(count => count)
+    const learned: Array<{ maxItems: number, maxCharacters: number }> = []
+
+    const requestQueue = new RequestQueue({ ...baseRequestQueueConfig, rate: 100, capacity: 100 })
+    const batchQueue = createBatchQueue(
+      requestQueue,
+      { maxCharactersPerBatch: 1000, maxItemsPerBatch: 4, batchDelay: 100 },
+      {
+        enableFallbackToIndividual: false,
+        learnedLimits: key => key === sampleProviderConfig.id ? { maxItems: 1, maxCharacters: 13 } : undefined,
+        onLimitsLearned: (_key, limits) => learned.push(limits),
+      },
+    )
+
+    for (let i = 0; i < 20; i++) {
+      const p = enqueueTexts(batchQueue, [`p-${i}`])
+      await vi.advanceTimersByTimeAsync(100)
+      await Promise.all(p)
+    }
+
+    expect(batchQueue.limitsFor(sampleProviderConfig.id)).toEqual({ maxItems: 2, maxCharacters: 500 })
+    expect(learned).toEqual([{ maxItems: 2, maxCharacters: 500 }])
+
+    for (let i = 20; i < 40; i++) {
+      const p = enqueueTexts(batchQueue, [`p-${i}`])
+      await vi.advanceTimersByTimeAsync(100)
+      await Promise.all(p)
+    }
+
+    expect(batchQueue.limitsFor(sampleProviderConfig.id)).toEqual({ maxItems: 4, maxCharacters: 1000 })
+    expect(learned).toEqual([
+      { maxItems: 2, maxCharacters: 500 },
+      { maxItems: 4, maxCharacters: 1000 },
+    ])
+  })
+
   it("falls back to an individual request when a single paragraph still comes back wrong", async () => {
     vi.useFakeTimers()
     // Every batch, even of one paragraph, comes back with an extra part.
